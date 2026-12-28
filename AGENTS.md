@@ -65,6 +65,8 @@ The labels bind-mount the current directory at `/results`; each run writes `moon
 Every label passes `--systemd=always` and `--security-opt label=disable` (Moonshine's session is a systemd user
 manager that manages its cgroup, which SELinux would otherwise need a host boolean for), `--cap-add SYS_PTRACE`
 (Moonshine calls `kcmp`, which podman's seccomp profile only allows with it, inside the user namespace),
+`--security-opt unmask=ALL` (Moonshine runs every app in a bubblewrap sandbox that mounts its own `/proc`, which the
+kernel refuses while podman masks parts of the container's; Moonshine then exits at startup),
 `--pids-limit -1` (parallel builds and links exceed podman's default of 2048), `--shm-size 1g`, and `--uts=host` with
 read-only mounts of the host's `/sys` and `/etc/os-release` (the report names the host, its model, link and OS). The image sets
 `ANV_DEBUG=video-encode`, without which Intel's Vulkan driver offers no video encode.
