@@ -131,7 +131,7 @@ build with "was not used in the crate graph".
 | `--client USER@HOST` | stream to a client on another machine (needs the `run-remote` label); see [Remote client](#remote-client) |
 | `--client-image IMAGE` | the client image the remote runs: by default `/usr/share/moonshine-test-headless/client-image`, which the image build writes from `GAMESTREAM_TEST_CLIENT_COMMIT` (`gamestream-test-client:sha-<commit>`, so the remote runs the same client as loopback), else `:latest`. Pulled on the remote each run, or used as is when it's already there (`podman load`). Preflight: podman on the remote, a render node it can open (else software decode), and once Moonshine is up, a TCP connect from the remote to Moonshine's HTTP port (57989) (else the "Remote client" check fails, naming the ports) |
 | `--decode HOW` | the client's decoding: `hw` (default), `sw`, or a render node. The harness picks the device once from the client's probe and passes `--decode-device`: `hw` takes Moonshine's own GPU over loopback (encode and decode on one device; else the VAAPI GPU with the most video memory), and on a remote client its VAAPI GPU with the most video memory; with no VAAPI GPU (NVIDIA), software. Codecs the device doesn't decode (`decodes` in the probe; HDR HEVC needs `hevc10`) are skipped with a row, like codecs Moonshine doesn't offer, so software decoding never lands in the numbers. The summary's client GPU and driver are that device's. Each stream's client summary records its `decoder`. Bench streams keep `--decode none`. NVIDIA (`run-nvidia`, no `/dev/dri`, no NVDEC VAAPI driver in the image) decodes in software |
-| `--nightjar` | after the battery, stream every workload once more per codec (`--seconds`, nothing dropped) to `nightjar-cli`, see [Nightjar's client](#nightjars-client). Loopback only |
+| `--nightjar` | after the battery, stream every workload once more per codec (`--seconds`, nothing dropped) to `nightjar-cli`, see [Nightjar's client](#nightjars-client). With `--client`, to `nightjar-cli` on that machine |
 | `--accept-gravitymark-license` | accept GravityMark's license without being asked |
 | `--strict` | exit 1 when a check failed, for CI |
 | `--log FILTER` | `MOONSHINE_LOG` for Moonshine and `RUST_LOG` for the GPU tests: a level or per-crate filter, e.g. `pixelforge=debug,ferriscope=trace` (info); at debug or trace the client logs the protocol too |
@@ -189,7 +189,12 @@ one trace per frame with Moonshine's and the client's spans.
 than moonlight-common-c. It negotiates what Moonlight can't: encrypted video and audio, and GF(2^16) video FEC when
 `/serverinfo` has `FecGf16Version` 1.
 
-- It takes a session URL, so the script calls `/launch` with the test client's pairing (`/work/keys`), then `/cancel`.
+- It takes a session URL, so `nightjar_session`, a small sh script run where the client is, calls `/launch` with the
+  test client's pairing, streams, then calls `/cancel`.
+- With `--client`, the binary and that script are copied over SSH to `~/.cache/mth-client/nightjar` and run in the
+  client image, with the `mth-client-keys` volume and the same ports. It links against FFmpeg and Opus, so if the
+  client image has other versions of them it doesn't start, and the `Nightjar` row is skipped.
+- It always streams as on a LAN, with 1024-byte packets, also over Tailscale.
 - It decodes on the same device as the test client (`--decode`), in software without a VAAPI GPU.
 - Its rows are checks only. moonshine-otel doesn't watch its streams, so the report card and the telemetry stay the
   test client's. The test build streams to it, not the baseline.

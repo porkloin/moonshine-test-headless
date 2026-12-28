@@ -141,7 +141,6 @@ done
 # Nothing to test: the common runs. Exit 0, so podman doesn't add an error of its own.
 [ ${#refs[@]} -gt 0 ] || [ $serve = 1 ] || { usage; exit 0; }
 [ $serve = 0 ] || baseline=0
-[ $nightjar = 0 ] || [ -z "$remote" ] || die "--nightjar streams on this machine only, not with --client"
 
 # --- What to test ----------------------------------------------------------------------------------------------
 
@@ -1489,27 +1488,60 @@ battery_streams() {
 
 # --- Nightjar --------------------------------------------------------------------------------------------------
 
-# nightjar_get PATH?QUERY: Moonshine's HTTPS API, as the paired test client.
-nightjar_get() {
-	curl -sk --max-time 30 --cert /work/keys/client.pem --key /work/keys/key.pem "https://127.0.0.1:$((base_port - 5))/$1"
+# nightjar_session: the client's side of one stream, run by sh here or in the remote's client container. nightjar-cli
+# neither pairs nor launches, so this launches the app with the test client's pairing and hands it the session's URL.
+# The key is the one it streams with. Arguments: KEYS HOST HTTPS_PORT APP MODE HDR TIMEOUT CLI, then CLI's after the URL.
+nightjar_session='
+keys=$1 base=https://$2:$3 app=$4 mode=$5 hdr=$6 limit=$7 cli=$8
+shift 8
+get() { curl -sk --max-time 30 --cert "$keys/client.pem" --key "$keys/key.pem" "$base/$1"; }
+id=$(get applist | tr -d "\n" | sed "s/<App>/\n&/g" | grep -F "<AppTitle>$app</AppTitle>" | sed "s:.*<ID>\([0-9]*\)</ID>.*:\1:")
+[ -n "$id" ] || { echo "Moonshine does not list the app $app"; exit 1; }
+reply=$(get "launch?appid=$id&mode=$mode&hdrMode=$hdr&corever=1&rikey=000102030405060708090a0b0c0d0e0f&rikeyid=123")
+url=$(printf %s "$reply" | tr -d "\n" | sed -n "s:.*<sessionUrl0>\(.*\)</sessionUrl0>.*:\1:p")
+[ -n "$url" ] || { echo "launch failed: $reply"; exit 1; }
+timeout "$limit" "$cli" "$url" "$@"
+status=$?
+get cancel > /dev/null
+exit $status
+'
+
+# nightjar_remote: put nightjar-cli and nightjar_session on the remote client, for its client image to run, and check
+# that it starts there: it links against FFmpeg and Opus, and the two images can have different versions of them.
+nightjar_dir='~/.cache/mth-client/nightjar'
+nightjar_remote() {
+	local status=0
+	mkdir -p /work/nightjar
+	cp /usr/local/bin/nightjar-cli /work/nightjar/
+	printf %s "$nightjar_session" > /work/nightjar/session.sh
+	rsh "mkdir -p $nightjar_dir $remote_out" &&
+		tar -C /work/nightjar -c nightjar-cli session.sh |
+		ssh "${ssh_opts[@]}" -o BatchMode=yes "$remote" "tar -x -C $nightjar_dir" 2>> "$logs/remote.log" || return 1
+	# Without arguments it says it needs a session URL, and exits 2.
+	rsh "podman run --rm -v $nightjar_dir:/nightjar:ro,Z --entrypoint /nightjar/nightjar-cli $client_image" > /dev/null || status=$?
+	[ $status = 2 ]
 }
 
-# nightjar_stream WORKLOAD CODEC HDR CSV: one clean stream to nightjar-cli. It neither pairs nor launches, so this
-# launches the app with the test client's pairing and hands it the session's URL. The key is the one it streams with.
+# nightjar_stream WORKLOAD CODEC HDR CSV: one clean stream to nightjar-cli, here or on the remote client.
 nightjar_stream() {
-	local id url codec=$2 status=0 opts=(BUTTERPOLLO_TEST_RFI=1 "BUTTERPOLLO_TEST_TIMING_CSV=$4")
+	local codec=$2 status=0 args=() opts=(BUTTERPOLLO_TEST_RFI=1 "BUTTERPOLLO_TEST_HOST=$host_addr")
 	next_session || return 1
-	id=$(nightjar_get applist | tr -d '\n' | sed 's/<App>/\n&/g' | grep -F "<AppTitle>$1</AppTitle>" | sed 's:.*<ID>\([0-9]*\)</ID>.*:\1:') ||
-		{ echo "Moonshine doesn't list the app $1"; return 1; }
-	url=$(nightjar_get "launch?appid=$id&mode=${mw}x${mh}x${mfps}&hdrMode=$3&corever=1&rikey=000102030405060708090a0b0c0d0e0f&rikeyid=123")
-	if [[ $url != *"<sessionUrl0>"* ]]; then echo "launch failed: $url"; return 1; fi
-	url=${url#*<sessionUrl0>} url=${url%%</sessionUrl0>*}
 	[ "$3" = 0 ] || codec+=-hdr
 	[ -z "$dec_dev" ] || opts+=(BUTTERPOLLO_TEST_HW_DECODER=vaapi "BUTTERPOLLO_TEST_HW_DEVICE=$dec_dev")
 	# Nightjar's own video FEC, which the Moonlight client can't ask for, when Moonshine has it.
 	[[ $serverinfo != *"<FecGf16Version>1<"* ]] || opts+=(NIGHTJAR_CLI_GF16=1)
-	env "${opts[@]}" timeout $((seconds + 30)) nightjar-cli "$url" "$codec" "$mw" "$mh" "$mfps" "$seconds" "$mkbps" || status=$?
-	nightjar_get cancel > /dev/null || true
+	args=("$host_addr" $((base_port - 5)) "$1" "${mw}x${mh}x${mfps}" "$3" $((seconds + 30)))
+	local stream_args=("$codec" "$mw" "$mh" "$mfps" "$seconds" "$mkbps")
+	if [ -z "$remote" ]; then
+		env "${opts[@]}" "BUTTERPOLLO_TEST_TIMING_CSV=$4" \
+			sh -c "$nightjar_session" sh /work/keys "${args[@]}" nightjar-cli "${stream_args[@]}"
+		return
+	fi
+	rsh "podman run --rm --network host --device /dev/dri --group-add keep-groups $(printf -- '-e %q ' "${opts[@]}") \
+-e BUTTERPOLLO_TEST_TIMING_CSV=/out/nightjar.csv -v mth-client-keys:/keys -v $remote_out:/out:Z -v $nightjar_dir:/nightjar:ro,Z \
+--entrypoint sh $client_image /nightjar/session.sh /keys $(printf '%q ' "${args[@]}") /nightjar/nightjar-cli \
+$(printf '%q ' "${stream_args[@]}") 2>&1" || status=$?
+	rsh "cat $remote_out/nightjar.csv && rm -f $remote_out/nightjar.csv" > "$4" 2>/dev/null || rm -f "$4"
 	return $status
 }
 
@@ -1518,7 +1550,7 @@ nightjar_stream() {
 # it decodes slower than they come (it copies every picture to memory, too slow for 4K at 120 fps) are its own doing.
 nightjar_row() {
 	local result=ok notes missing decode_p99
-	if ! grep -q '^RESULT ' "$2"; then
+	if ! grep -q '^RESULT ' "$2" || [ ! -s "$3" ]; then
 		row "$1" FAIL "Nightjar's client didn't stream; see ${2#"$mout"/}" "$5"
 		return
 	fi
@@ -1553,6 +1585,10 @@ nightjar_row() {
 # stays the test client's.
 nightjar_streams() {
 	local w codec range label f status watcher="" ldir=$mlogs/nightjar
+	if [ -n "$remote" ] && ! nightjar_remote; then
+		row "Nightjar" skipped "nightjar-cli doesn't start in $client_image on $remote (logs/remote.log)"
+		return 0
+	fi
 	start_server test "$mwork/server-nightjar" || return 1
 	client list > /dev/null 2>&1 || pair_client || { stop_server; return 1; }
 	mkdir -p "$ldir"
