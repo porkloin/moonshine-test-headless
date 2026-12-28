@@ -9,10 +9,12 @@
 # commit on its main branch, built against this image's packages, and its image of that commit (sha-COMMIT, which
 # its CI publishes for every main commit) for --client runs on another machine; and a moonshine-otel release, built
 # at run time (view/Containerfile pins the same release); and a framestamp release, whose picture the client's
-# --check-picture draws again, so the two move together.
+# --check-picture draws again, so the two move together. And nightjar-cli, Nightjar's own headless client, for
+# --nightjar: a full commit hash on its main branch (a shallow fetch needs all of it).
 ARG GAMESTREAM_TEST_CLIENT_COMMIT=e0a987a
 ARG MOONSHINE_OTEL_VERSION=v1.4.1
 ARG FRAMESTAMP_VERSION=v0.1.0
+ARG NIGHTJAR_COMMIT=cef67848961f63567f0002092df4b992d2511d9d
 
 FROM docker.io/library/archlinux:latest
 LABEL org.opencontainers.image.source=https://github.com/porkloin/moonshine-test-headless
@@ -41,6 +43,15 @@ RUN git clone --quiet https://github.com/porkloin/gamestream-test-client /tmp/gt
     && install -m755 /tmp/gtc-build/gamestream-test-client /usr/local/bin/ \
     && rm -rf /tmp/gtc /tmp/gtc-build \
     && gamestream-test-client --help > /dev/null
+# nightjar-cli, the same way, with FFmpeg's decoders.
+ARG NIGHTJAR_COMMIT
+RUN git init --quiet /tmp/nightjar && cd /tmp/nightjar \
+    && git fetch --quiet --depth 1 https://github.com/RamazanKara/nightjar "$NIGHTJAR_COMMIT" \
+    && git -c advice.detachedHead=false checkout --quiet FETCH_HEAD && cd protocol \
+    && CARGO_HOME=/tmp/nightjar-cargo CARGO_TARGET_DIR=/tmp/nightjar-build \
+      cargo build --quiet --release --locked -p nightjar-cli --features ffmpeg \
+    && install -m755 /tmp/nightjar-build/release/nightjar-cli /usr/local/bin/ \
+    && rm -rf /tmp/nightjar*
 COPY moonshine-test-headless /usr/local/bin/moonshine-test-headless
 COPY battery.json targets.json grafana/test-runs-queries.json /usr/share/moonshine-test-headless/
 # The client's image of the same commit, for --client runs on another machine.
@@ -50,8 +61,10 @@ RUN echo "ghcr.io/porkloin/gamestream-test-client:sha-$GAMESTREAM_TEST_CLIENT_CO
 ARG MTH_COMMIT=dev
 ARG MOONSHINE_OTEL_VERSION
 ARG FRAMESTAMP_VERSION
+ARG NIGHTJAR_COMMIT
 RUN jq -n --arg h "$MTH_COMMIT" --arg c "$GAMESTREAM_TEST_CLIENT_COMMIT" --arg o "$MOONSHINE_OTEL_VERSION" \
-      --arg f "$FRAMESTAMP_VERSION" '{harness: $h, client: $c, otel: $o, framestamp: $f}' \
+      --arg f "$FRAMESTAMP_VERSION" --arg n "${NIGHTJAR_COMMIT::7}" \
+      '{harness: $h, client: $c, otel: $o, framestamp: $f, nightjar: $n}' \
       > /usr/share/moonshine-test-headless/versions.json
 # hdrneon (the hdrneon and hdrneon-cycle workloads), from its latest release, checked against its published checksums.
 RUN cd /tmp && name=hdrneon-linux-x86_64 \

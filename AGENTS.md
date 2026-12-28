@@ -19,7 +19,7 @@ podman flags, and how the repository is laid out. README.md is the short version
   into `~/.cache/moonshine-test-headless/`, or of the checkout at `MOONSHINE_OTEL`). Edit it rather than the JSON; a metric in targets.json without a query fails it.
 - `Containerfile`: Arch Linux (its Mesa has the H.264 and H.265 video codecs enabled), the systemd user manager,
   PipeWire and Xwayland for Moonshine's session, the Rust toolchain, the workloads (vkcube, glxgears, hdrneon), and the
-  test client built from source. It pins the two tools the harness uses, as `ARG`s at its top:
+  test client built from source. It pins the tools the harness uses, as `ARG`s at its top:
   - `GAMESTREAM_TEST_CLIENT_COMMIT`: a commit on [gamestream-test-client](https://github.com/porkloin/gamestream-test-client)'s
     main branch, the headless Moonlight client. It's built in the image against the image's own packages, and
     `--client` runs its published image of the same commit (`sha-COMMIT`, which its CI pushes for every main commit).
@@ -36,6 +36,10 @@ podman flags, and how the repository is laid out. README.md is the short version
   - `FRAMESTAMP_VERSION`: a [framestamp](https://github.com/porkloin/framestamp) release, the test pattern whose
     every frame the client draws again (`--check-picture`). The client's `pattern.c` has to draw the same picture,
     so bump the two together.
+
+  - `NIGHTJAR_COMMIT`: a full commit hash on [Nightjar](https://github.com/RamazanKara/nightjar)'s main branch, whose
+    headless client (`protocol/cli`) `--nightjar` streams to. Its options and output aren't a stable interface, so
+    run `--nightjar` after a bump.
 
   Bump a pin only to a commit or tag on the tool's main branch, so a squash merge can't leave it pointing at nothing.
   To try an unmerged client, build with `--build-arg GAMESTREAM_TEST_CLIENT_COMMIT=...` and pass the matching image
@@ -127,6 +131,7 @@ build with "was not used in the crate graph".
 | `--client USER@HOST` | stream to a client on another machine (needs the `run-remote` label); see [Remote client](#remote-client) |
 | `--client-image IMAGE` | the client image the remote runs: by default `/usr/share/moonshine-test-headless/client-image`, which the image build writes from `GAMESTREAM_TEST_CLIENT_COMMIT` (`gamestream-test-client:sha-<commit>`, so the remote runs the same client as loopback), else `:latest`. Pulled on the remote each run, or used as is when it's already there (`podman load`). Preflight: podman on the remote, a render node it can open (else software decode), and once Moonshine is up, a TCP connect from the remote to Moonshine's HTTP port (57989) (else the "Remote client" check fails, naming the ports) |
 | `--decode HOW` | the client's decoding: `hw` (default), `sw`, or a render node. The harness picks the device once from the client's probe and passes `--decode-device`: `hw` takes Moonshine's own GPU over loopback (encode and decode on one device; else the VAAPI GPU with the most video memory), and on a remote client its VAAPI GPU with the most video memory; with no VAAPI GPU (NVIDIA), software. Codecs the device doesn't decode (`decodes` in the probe; HDR HEVC needs `hevc10`) are skipped with a row, like codecs Moonshine doesn't offer, so software decoding never lands in the numbers. The summary's client GPU and driver are that device's. Each stream's client summary records its `decoder`. Bench streams keep `--decode none`. NVIDIA (`run-nvidia`, no `/dev/dri`, no NVDEC VAAPI driver in the image) decodes in software |
+| `--nightjar` | after the battery, stream every workload once more per codec (`--seconds`, nothing dropped) to `nightjar-cli`, see [Nightjar's client](#nightjars-client). Loopback only |
 | `--accept-gravitymark-license` | accept GravityMark's license without being asked |
 | `--strict` | exit 1 when a check failed, for CI |
 | `--log FILTER` | `MOONSHINE_LOG` for Moonshine and `RUST_LOG` for the GPU tests: a level or per-crate filter, e.g. `pixelforge=debug,ferriscope=trace` (info); at debug or trace the client logs the protocol too |
@@ -177,6 +182,22 @@ one trace per frame with Moonshine's and the client's spans.
   1392-byte packets. Loopback streams pass `--packet-size 1392`, as a LAN client, since moonlight-common-c counts
   127.0.0.1 as remote. Invalidation is offered for HEVC and AV1 only, as every moonlight-qt decoder does, so H.264
   loss streams recover with IDRs.
+
+## Nightjar's client
+
+`--nightjar` adds a second, independent client: `nightjar-cli`, on the streaming engine of the Nightjar apps rather
+than moonlight-common-c. It negotiates what Moonlight can't: encrypted video and audio, and GF(2^16) video FEC when
+`/serverinfo` has `FecGf16Version` 1.
+
+- It takes a session URL, so the script calls `/launch` with the test client's pairing (`/work/keys`), then `/cancel`.
+- It decodes on the same device as the test client (`--decode`), in software without a VAAPI GPU.
+- Its rows are checks only. moonshine-otel doesn't watch its streams, so the report card and the telemetry stay the
+  test client's. The test build streams to it, not the baseline.
+- Not covered: packet loss, framestamp's picture check and click timing, which it doesn't have. Workloads that measure
+  `hdr_transitions` are skipped: it fails every picture of an HDR stream that isn't HDR10, and Moonshine sends SDR
+  content as SDR.
+- `logs/nightjar/<workload>-<codec>.log` is its output, `.csv` a row per frame, with Moonshine's capture, encode and
+  send times and the clock offset when Moonshine reports them.
 
 ## Workloads
 
@@ -247,6 +268,7 @@ In order; a failed build stops the run.
 | `<workload>: <codec>` failing with "asked for WxH@FPS at K kb/s, Moonshine streamed ..." | with the statistics socket: the stream moonshine-otel recorded (`runs[0].config` width, height, target_fps, bitrate) isn't the mode asked for. A lower bitrate passes, down to a tenth of the request, and the stream's notes give it: a Moonshine that fits FEC, audio and packet overhead inside the client's bitrate, as Sunshine does, encodes video below it |
 | `<workload>: <codec>`, and `<workload>: <codec>, packet loss` | the client streamed (exit 0), got frames, saw no decode errors or corrupt frames, and wasn't frozen (gaps of over three frame intervals, the client's `stalls`) for half the stream or more. A failed row starts with why. Frozen half the stream because of the client, though (it asked for keyframes itself, its decode queue overflowing or its decoder failing a frame, or its decode p99 is over the frame interval) is the row's `client` result, not FAIL: the host isn't failed for the client machine's trouble. On framestamp's streams (`--check-picture`) it also fails for corrupt pictures with nothing lost (the encoder's), corruption lasting past the frame after a recovery frame or keyframe (recovery not making the picture whole), or most stamps unreadable (the picture isn't framestamp's at the stream's size), and the notes add how many were corrupt. The notes give frames, missing frames, keyframes, freezes and seconds frozen; on packet-loss streams also RFI requests and recovery frames; and then the client's own trouble: keyframes it asked for itself (by why) and "client-limited" when its decode p99 is over the frame interval. What a display would show (the client's model of moonlight-qt's presenting) is on the report card and the board, not here. "packet loss" drops every packet of one frame in 120 by frame number (`--loss-frame-every 120`), the same frames on both builds; its notes start with how many frames were dropped on purpose |
 | `<workload>: <codec>, clicks` (, baseline) | a click stream: at least 30 s (`--seconds` if longer) clicking every 300 ms (`--click-every 300`); ok when at least nine clicks in ten flashed and every picture decoded; a p95 over three times the median is called out ("slow tail") with the missing frames |
+| `Nightjar, <workload>: <codec>` | with `--nightjar`: nightjar-cli exited 0, which takes at least 30 decoded pictures, no decode failure or picture of the wrong size (or SDR when HDR was asked for), audio packets, and a stream that lasted `--seconds`. The notes give frames decoded, frame rate and host latency after 2 s of warmup, missing frame numbers and whether GF(2^16) FEC was on. `client` instead of ok when frames are missing and its decode p99 is over the frame interval: it copies every decoded picture to memory, too slow for 4K HEVC at 120 fps, and drops frames once its queue is full |
 | Speed vs baseline | with `--baseline`: skipped when either Moonshine has no statistics socket (the baseline's battery streams still run) |
 | Benchmark (baseline) Moonshine, `<workload>`, `<codec>` / `<workload>: speed <codec> vs baseline` | with `--baseline`, per comparing workload that's timed: N streams of `--seconds` + 2 s per codec from each build (`--decode none`, nothing dropped), recorded by `watch`, then `moonshine-otel compare`: exit 0 ok, 1 FAIL (slower), 2 skipped (no verdict). An ok row counts the report's other verdicts ("no regression; 9 improved, 4 changed") |
 
@@ -310,6 +332,7 @@ notes are the full sentences, and `logs/run.log` is the terminal's output withou
 | `logs/<workload>-<codec>-<clean\|loss\|click>.log`, `.json`, `.csv` | the client's summary, its JSON form, and one row per frame |
 | `logs/<workload>-<codec>-clean.gpu.csv` | GPU busy percent every 200 ms (`ms,busy`), when the GPU reports it |
 | `logs/timing/<workload>-<codec>-<stream>.json`, `.frames.csv` | moonshine-otel's result for that stream (schema in moonshine-otel) and its per-frame stage timings |
+| `logs/nightjar/` | with `--nightjar`: per stream, nightjar-cli's output and its per-frame CSV |
 | `logs/baseline/` | with `--baseline`: the baseline build's battery streams, named as the test build's are in `logs/` |
 | `logs/bench/<test\|base>/<workload>/<codec>/` | with `--baseline`: per timed stream, moonshine-otel's result and `.frames.csv`, the client's log and `stream-<n>.csv` |
 | `logs/bench/compare-<workload>-<codec>.md` | the comparison |

@@ -35,6 +35,7 @@
 #   --client USER@HOST          stream to the client on another machine over SSH (use the run-remote label)
 #   --client-image IMAGE        the client image that machine runs
 #   --decode HOW                hw (default), sw, or a render node such as /dev/dri/renderD129
+#   --nightjar                  also stream every workload to Nightjar's client, as checks of their own
 #
 # Moonshine
 #   --moonshine-config KEY=VAL  set a key in its config, e.g. stream.video.rate_control=vbr; repeatable
@@ -91,7 +92,7 @@ say() { clear_progress; printf '\n%s==> %s%s\n' "$c_head" "$*" "$c_off"; }
 seconds=20 codecs="" stream=1 serve=0 strict=0 log_filter=info baseline=0 iterations=5 traces=1 refs=() base_refs=() chaos=()
 apps=() tier="" app_command="" accept_gravitymark=0 hdr=0 battery=/usr/share/moonshine-test-headless/battery.json
 targets=/usr/share/moonshine-test-headless/targets.json
-mode_args=() default_kbps="" max_packet_size="" decode=hw remote="" config_test=() config_base=() loss=""
+mode_args=() default_kbps="" max_packet_size="" decode=hw remote="" config_test=() config_base=() loss="" nightjar=0
 # The client image built from the same client as this image's own, when the image says.
 client_image=$(cat /usr/share/moonshine-test-headless/client-image 2>/dev/null || echo ghcr.io/porkloin/gamestream-test-client:latest)
 # The tools' versions (the image's build records them), on every run's metrics and in its versions.json.
@@ -129,6 +130,7 @@ while [ $# -gt 0 ]; do
 	--baseline-moonshine-config) config_base+=("${2:?--baseline-moonshine-config needs KEY=VALUE}"); shift 2 ;;
 	--log) log_filter=${2:?--log needs a filter}; shift 2 ;;
 	--strict) strict=1; shift ;;
+	--nightjar) nightjar=1; shift ;;
 	--serve) serve=1; shift ;;
 	--loss) if [ $# -gt 1 ] && [[ $2 != -* ]]; then loss=$2; shift 2; else loss=all; shift; fi ;;
 	-h | --help) help; exit 0 ;;
@@ -139,6 +141,7 @@ done
 # Nothing to test: the common runs. Exit 0, so podman doesn't add an error of its own.
 [ ${#refs[@]} -gt 0 ] || [ $serve = 1 ] || { usage; exit 0; }
 [ $serve = 0 ] || baseline=0
+[ $nightjar = 0 ] || [ -z "$remote" ] || die "--nightjar streams on this machine only, not with --client"
 
 # --- What to test ----------------------------------------------------------------------------------------------
 
@@ -1078,6 +1081,15 @@ verbose=()
 # A session's Wayland socket stays taken until Moonshine exits, and there are 32 (wayland-1 to wayland-32), so
 # Moonshine starts again before it runs out.
 max_sessions=30
+# next_session: count a session about to start, on a fresh Moonshine when this one has had its share.
+next_session() {
+	if [ "$sessions" -ge $max_sessions ]; then
+		stop_server
+		start_server "$server_side" "$server_dir" > /dev/null || return 1
+		client list > /dev/null 2>&1 || pair_client > /dev/null || return 1
+	fi
+	sessions=$((sessions + 1))
+}
 client() {
 	if [ "$1" = stream ]; then
 		local app=$2 a decoding=("${dec_args[@]}")
@@ -1096,14 +1108,7 @@ client() {
 		fi
 	fi
 	# Here, not above: a traced stream comes through twice, and this is its second, untraced pass.
-	if [ "$1" = stream ] && [ -n "$server_pid" ]; then
-		if [ "$sessions" -ge $max_sessions ]; then
-			stop_server
-			start_server "$server_side" "$server_dir" > /dev/null || return 1
-			client list > /dev/null 2>&1 || pair_client > /dev/null || return 1
-		fi
-		sessions=$((sessions + 1))
-	fi
+	if [ "$1" = stream ] && [ -n "$server_pid" ]; then next_session || return 1; fi
 	if [ -z "$remote" ]; then
 		gamestream-test-client --keys /work/keys --host 127.0.0.1 --port "$base_port" "${verbose[@]}" "$@"
 		return
@@ -1143,7 +1148,9 @@ write_versions() {
 		jq -Rn '[inputs | split("\t") | {key: .[0], value: .[1]}] | from_entries')
 	jq -n --arg h "$harness_version" --arg c "$(client_version_used)" --arg o "$otel_version" --argjson code "$refs" \
 		--arg f "$(jq -r '.framestamp // "N/A"' <<< "$versions")" \
-		'{"moonshine-test-headless": $h, "gamestream-test-client": $c, "moonshine-otel": $o, framestamp: $f, code: $code}' \
+		--arg n "$([ $nightjar = 0 ] || jq -r '.nightjar // "N/A"' <<< "$versions")" \
+		'{"moonshine-test-headless": $h, "gamestream-test-client": $c, "moonshine-otel": $o, framestamp: $f, code: $code}
+			+ (if $n != "" then {"nightjar-cli": $n} else {} end)' \
 		> "$out/versions.json"
 }
 
@@ -1480,6 +1487,96 @@ battery_streams() {
 	stop_server
 }
 
+# --- Nightjar --------------------------------------------------------------------------------------------------
+
+# nightjar_get PATH?QUERY: Moonshine's HTTPS API, as the paired test client.
+nightjar_get() {
+	curl -sk --max-time 30 --cert /work/keys/client.pem --key /work/keys/key.pem "https://127.0.0.1:$((base_port - 5))/$1"
+}
+
+# nightjar_stream WORKLOAD CODEC HDR CSV: one clean stream to nightjar-cli. It neither pairs nor launches, so this
+# launches the app with the test client's pairing and hands it the session's URL. The key is the one it streams with.
+nightjar_stream() {
+	local id url codec=$2 status=0 opts=(BUTTERPOLLO_TEST_RFI=1 "BUTTERPOLLO_TEST_TIMING_CSV=$4")
+	next_session || return 1
+	id=$(nightjar_get applist | tr -d '\n' | sed 's/<App>/\n&/g' | grep -F "<AppTitle>$1</AppTitle>" | sed 's:.*<ID>\([0-9]*\)</ID>.*:\1:') ||
+		{ echo "Moonshine doesn't list the app $1"; return 1; }
+	url=$(nightjar_get "launch?appid=$id&mode=${mw}x${mh}x${mfps}&hdrMode=$3&corever=1&rikey=000102030405060708090a0b0c0d0e0f&rikeyid=123")
+	if [[ $url != *"<sessionUrl0>"* ]]; then echo "launch failed: $url"; return 1; fi
+	url=${url#*<sessionUrl0>} url=${url%%</sessionUrl0>*}
+	[ "$3" = 0 ] || codec+=-hdr
+	[ -z "$dec_dev" ] || opts+=(BUTTERPOLLO_TEST_HW_DECODER=vaapi "BUTTERPOLLO_TEST_HW_DEVICE=$dec_dev")
+	# Nightjar's own video FEC, which the Moonlight client can't ask for, when Moonshine has it.
+	[[ $serverinfo != *"<FecGf16Version>1<"* ]] || opts+=(NIGHTJAR_CLI_GF16=1)
+	env "${opts[@]}" timeout $((seconds + 30)) nightjar-cli "$url" "$codec" "$mw" "$mh" "$mfps" "$seconds" "$mkbps" || status=$?
+	nightjar_get cancel > /dev/null || true
+	return $status
+}
+
+# nightjar_row NAME LOG CSV STATUS SHOWN: ok when nightjar-cli exited 0: at least 30 pictures decoded, none failed or
+# at the wrong size (or, in HDR, not HDR), audio arrived, and the stream lasted its whole length. Frames missing while
+# it decodes slower than they come (it copies every picture to memory, too slow for 4K at 120 fps) are its own doing.
+nightjar_row() {
+	local result=ok notes missing decode_p99
+	if ! grep -q '^RESULT ' "$2"; then
+		row "$1" FAIL "Nightjar's client didn't stream; see ${2#"$mout"/}" "$5"
+		return
+	fi
+	# Frame numbers that never came, between the first and the last.
+	missing=$(awk -F, 'NR > 1 && $1 != "" {if (!n++) first = $1; last = $1} END {print n ? last - first + 1 - n : 0}' "$3")
+	# Decode p99 in ms, after 2 s of warmup, when it's over the frame interval.
+	decode_p99=$(awk -F, 'NR == 2 {start = $2 + 2000} NR > 1 && $2 >= start {print $4}' "$3" | sort -n |
+		awk -v f="$mfps" '{d[NR] = $1} END {p = d[int((NR - 1) * 0.99) + 1]; if (p > 1000 / f) printf "%.1f", p}')
+	notes=$(awk -v missing="$missing" '
+		# value NAME: the NAME=VALUE on this line.
+		function value(name,  i) {
+			for (i = 2; i <= NF; i++) if (index($i, name "=") == 1) return substr($i, length(name) + 2)
+		}
+		/^RESULT / {decoded = value("decoded_frames"); failures = value("failures"); audio = value("audio_packets")}
+		/^STEADY / {fps = sprintf(" at %.1f fps", value("fps"))}
+		/^STEADY_HOST / {host = sprintf(", host latency p50 %.1f ms, p99 %.1f ms", value("p50_ms"), value("p99_ms"))}
+		/^FEC gf16/ {fec = ", GF(2^16) FEC"}
+		END {
+			printf "%d frames decoded%s, %d missing, %d failures%s%s%s", decoded, fps, missing, failures, host, fec,
+				audio ? "" : ", no audio"
+		}' "$2")
+	if [ -n "$decode_p99" ]; then
+		notes+=", client-limited: decode p99 $decode_p99 ms"
+		[ "$missing" = 0 ] || result=client
+	fi
+	[ "$4" = 0 ] || result=FAIL notes+="; see ${2#"$mout"/}"
+	row "$1" $result "$notes" "$5"
+}
+
+# nightjar_streams: a clean stream of every workload in every codec from the Moonshine under test to nightjar-cli,
+# one check row each. moonshine-otel doesn't watch them: the two clients measure differently, so the report card
+# stays the test client's.
+nightjar_streams() {
+	local w codec range label f status watcher="" ldir=$mlogs/nightjar
+	start_server test "$mwork/server-nightjar" || return 1
+	client list > /dev/null 2>&1 || pair_client || { stop_server; return 1; }
+	mkdir -p "$ldir"
+	for w in "${workloads[@]}"; do
+		say "${wl_title[$w]}, Nightjar's client"
+		# In an HDR stream nightjar-cli fails every picture that isn't HDR10, and Moonshine sends SDR ones as SDR.
+		if jq -e 'index("hdr_transitions")' <<< "${wl_measures[$w]}" > /dev/null; then
+			row "Nightjar, ${wl_title[$w]}" skipped "nightjar-cli takes only HDR10 pictures in an HDR stream, and this switches to SDR" "all codecs"
+			continue
+		fi
+		range=""
+		[ "${wl_hdr[$w]}" = 0 ] || range=" HDR"
+		offered_codecs "${wl_hdr[$w]}"
+		for codec in "${offered[@]}"; do
+			label="$codec$range"
+			progress "$label"
+			f=$ldir/$(file "$w")-$codec status=0
+			nightjar_stream "$w" "$codec" "${wl_hdr[$w]}" "$f.csv" > "$f.log" 2>&1 || status=$?
+			nightjar_row "Nightjar, ${wl_title[$w]}: $label" "$f.log" "$f.csv" $status "$label"
+		done
+	done
+	stop_server
+}
+
 # --- Baseline --------------------------------------------------------------------------------------------------
 
 # The workloads that compare builds: timed streams for those measured in Moonshine (host latency or smoothness). The
@@ -1584,7 +1681,9 @@ for m in "${modes[@]}"; do
 	mkdir -p "$mlogs" "$mwork"
 	rows=("${shared_rows[@]}") noted=() run_name="" summary_args=()
 	mode_open=1
-	battery_streams test || true
+	if battery_streams test && [ $nightjar = 1 ] && [ $stream = 1 ] && [ ${#workloads[@]} -gt 0 ]; then
+		nightjar_streams || true
+	fi
 	if [ $compare = 1 ]; then
 		mkdir -p "$mlogs/bench"
 		battery_streams base || true
