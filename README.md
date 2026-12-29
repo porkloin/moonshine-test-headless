@@ -102,6 +102,9 @@ available to test more realistic network conditions:
      -- --pixelforge 123 --chaos --loss-bursty 2:8 --delay 30:10
    ```
 
+   `--nightjar` also streams every workload to [Nightjar](https://github.com/RamazanKara/nightjar)'s headless client,
+   which negotiates the protocol extensions Moonlight doesn't have.
+
 2. **Remote SSH client.** The client runs on another machine over SSH and streams across your real LAN, Wi-Fi or
    Tailscale, decoding on that machine's GPU. That machine needs podman, and SSH asks for its password once:
 
