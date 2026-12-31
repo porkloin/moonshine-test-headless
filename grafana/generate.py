@@ -39,10 +39,6 @@ Layout, dashboard, query_var, stat, target = _mo.Layout, _mo.dashboard, _mo.quer
 STAGES = _mo.STAGES
 
 
-# --------------------------------------------------------------------------------------------
-# Test runs: a moonshine-test-headless run's streams, scored against the targets
-# --------------------------------------------------------------------------------------------
-
 # Which workloads a run can have, and which measurements apply to each.
 BATTERY = HERE.parent / "battery.json"
 DEFAULT_MEASURES = ["correctness", "smoothness", "server_latency", "loss_recovery", "bitrate"]
@@ -101,20 +97,19 @@ def clean_switching(sel):
     return f'({switching(sel)} unless on (stream_key) {lossy})'
 
 
-# Empty when run B is run A, so B's series vanish and one run shows as one number, one set of bars, one line.
+# Hides run B when it's the same as run A.
 DIFFERENT_RUNS = ('label_replace(vector(1), "r", "$run/$side", "", "") unless on (r) '
                   'label_replace(vector(1), "r", "$run_b/$side_b", "", "")')
-# A and B are each a run and a side of it: a run with a baseline holds both builds' streams (side="base" and "test").
+# A and B are each a run and a side of it (base or test).
 A_SEL, B_SEL = 'run="$run", side="$side"', 'run="$run_b", side="$side_b"'
 
 
 def only_if_compared(expr):
     return f"({expr}) and on () ({DIFFERENT_RUNS})"
 
-# Each scored metric as PromQL over the client's streams that `sel` picks (Moonshine's are joined to them), in the
-# metric's unit in targets.json: frame intervals multiply seconds by the frame rate Moonshine sent at (per stream, or the side's average).
+# Each metric as PromQL for the streams `sel` picks. Frame intervals are at the rate Moonshine actually sent.
 SCORED = {
-    # 0 only when there were streams to count in: a side without them is "not measured", not a clean score.
+    # No streams means "not measured", not 0.
     "bad_pictures": lambda sel: f'sum({whole("moonshine_client_frames_total", sel + ", result!=\"ok\"")}) or 0 * sum({whole("moonshine_client_frames_total", sel)})',
     # framestamp's streams: pictures that didn't match what it drew, and the longest corruption from a recovery on.
     "picture_corrupt": lambda sel: (
@@ -122,18 +117,15 @@ SCORED = {
         f' or 0 * sum({whole("moonshine_client_picture_frames_total", sel)})'),
     "picture_recovery": lambda sel: f'max({whole("moonshine_client_picture_recovery_corrupt", sel)})',
     "missing_clean": lambda sel: f'sum({whole("moonshine_client_frames_missing_total", sel + UNDROPPED)}) or 0 * sum({whole("moonshine_client_frames_total", sel + UNDROPPED)})',
-    # Each stream's p99 in its own frame intervals (Moonshine's sending rate), then the median stream: pooling streams
-    # at different rates mixes their intervals, and one stalled stream (lost frames and delivered rate show it) would
-    # otherwise outweigh the rest.
+    # The median stream's p99, so one stalled stream doesn't outweigh the rest.
     "frame_time_p99": lambda sel: (
         f'quantile(0.5, histogram_quantile(0.99, sum by (stream_key) ('
         f'{whole("moonshine_client_frame_interval_seconds", sel + CLEAN)})) * {sent_fps(sel + CLEAN)})'),
     "fps_delivered": lambda sel: delivered(sel + CLEAN),
-    # Not the loss streams: their extra keyframes would make the tail the keyframes' encode time.
+    # Loss streams would add their extra keyframes to the tail.
     "server_p99_ms": lambda sel: f'1000 * histogram_quantile(0.99, sum({host("moonshine_frame_duration_seconds", CAPTURED, sel + ", stream!=\"loss\"")}))',
     "freeze_p95": lambda sel: f'histogram_quantile(0.95, sum({whole("moonshine_client_freeze_duration_seconds", sel)})) * {per_side_fps(sel)}',
-    # Freezes a keyframe the client asked for itself ended (its decode queue overflowed, its decoder failed) aren't
-    # Moonshine's to recover: they leave the count, up to as many as ended with a keyframe.
+    # Leave out freezes that ended with a keyframe the client asked for because of its own trouble.
     "recovered_without_keyframe": lambda sel: (
         f'100 * (histogram_count(sum({whole("moonshine_client_freeze_duration_seconds", sel + ", recovered_by=\"recovery_frame\"")})) or vector(0))'
         f' / (histogram_count(sum({whole("moonshine_client_freeze_duration_seconds", sel)}))'
@@ -141,8 +133,7 @@ SCORED = {
         f' scalar(histogram_count(sum({whole("moonshine_client_freeze_duration_seconds", sel + ", recovered_by=\"keyframe\"")})) or vector(0)))'
         f' > 0)'),
     "click_median": lambda sel: f'histogram_quantile(0.5, sum({whole("moonshine_client_click_duration_seconds", sel)})) * {per_side_fps(sel)}',
-    # Both from Moonshine, after watch's warmup (which holds each stream's opening keyframe), on the clean streams
-    # whose content switched and that lost nothing: a keyframe the client asked for to recover isn't a switch's.
+    # Only streams that lost nothing, so recovery keyframes don't count as switches.
     "keyframes_per_switch": lambda sel: (
         f'sum({host("moonshine_frames_total", "frame_kind=\"key\"", sel + CLEAN)} and on (stream_key) {clean_switching(sel + CLEAN)})'
         f' / (sum({clean_switching(sel + CLEAN)}) > 0)'),
@@ -156,8 +147,7 @@ SCORED = {
         f'100 * (sum({whole("moonshine_client_display_judder_total", sel + CLEAN + VSYNC)})'
         f' or 0 * sum({whole("moonshine_client_display_frames_total", sel + CLEAN + VSYNC)}))'
         f' / sum({whole("moonshine_client_display_frames_total", sel + CLEAN + VSYNC + ", shown=\"true\"")})'),
-    # The client machine's own: how slowly it decodes (frame intervals at the rate Moonshine sent), and keyframes it
-    # asked for because of itself.
+    # The client machine's own trouble.
     "client_decode_p99": lambda sel: f'histogram_quantile(0.99, sum({whole("moonshine_client_decode_duration_seconds", sel + CLEAN)})) * {per_side_fps(sel + CLEAN)}',
     "client_keyframes": lambda sel: (
         f'sum({whole("moonshine_client_idr_requests_total", sel + CLIENT_CAUSED)})'
@@ -406,10 +396,7 @@ def test_runs():
                         "legend": {"displayMode": "list", "placement": "bottom"}, "tooltip": {"mode": "multi"}},
         }
 
-    # Through the stream: each run pinned to its own window (@ A's end, back over the longer run's length), B moved
-    # onto A's (offset by the difference of their starts), on seconds since A's first frame.
-    # Each workload's timelines span its own streams: its window in run A (a_start_<w>, a_end_<w>), the longer of its
-    # two runs (len_<w>), and how far B's are from A's (shift_<w>).
+    # Timelines show seconds since each workload's first frame: B is shifted onto A's window.
     def window(wid):
         return re.sub(r"[^A-Za-z0-9]", "_", wid)
 
@@ -487,8 +474,7 @@ def test_runs():
 
     sel_a = run_sel["A"]
 
-    # Each run the same: its report card (tiles colored by their bands), then its machines and stream config in a row of
-    # its own, to fold away on a short screen. Run B's fold until wanted.
+    # The same rows for each run, with B's folded.
     for side, run, name in [("A", "$run", "${a_id}"), ("B", "$run_b", "${b_id}")]:
         card = L.row(f"Report card · {side} · {name}")
         card["collapsed"] = side == "B"
@@ -500,7 +486,7 @@ def test_runs():
         p.append(info)
         setup(run, info["panels"] if info["collapsed"] else p)
 
-    # A section per workload: the measurements battery.json binds to it, A beside B. Folded; open the ones the runs had.
+    # A folded section per workload.
     for wid, w in battery.items():
         row = L.row(w.get("title", wid))
         row["collapsed"] = True
@@ -510,8 +496,7 @@ def test_runs():
         # Measurements can share a panel (smoothness and load both chart pacing): once each.
         titles = set()
         panels = [panel for panel in panels if not (panel["title"] in titles or titles.add(panel["title"]))]
-        # Its tiles in a line first, then its charts on lines of their own.
-        # Lines of up to six tiles, each line filling the width so nothing floats up beside a short one.
+        # Tiles first, up to six a line, then the charts.
         tiles = [panel for panel in panels if panel["type"] == "stat"]
         for i in range(0, len(tiles), 6):
             line = tiles[i:i + 6]
@@ -560,8 +545,7 @@ def test_runs():
         end = 'max(max_over_time(moonshine_client_stream_end_seconds{{{run}, {sel}}}[$__range]))'
         a_start, b_start = start.format(run=A_SEL, sel=sel), start.format(run=B_SEL, sel=sel)
         a_end, b_end = end.format(run=A_SEL, sel=sel), end.format(run=B_SEL, sel=sel)
-        # Each falls back to a number, so a run without this workload (or recorded before the stream start and end
-        # gauges) leaves its timelines empty instead of their queries broken.
+        # Fall back to a number so a run without this workload doesn't break the queries.
         return [
             hidden_number(f"a_start_{w}", f"floor({a_start}) or vector(0)"),
             hidden_number(f"a_end_{w}", f"ceil({a_end}) or vector(0)"),
@@ -615,9 +599,7 @@ def test_runs():
 
 def main():
     targets = json.loads(TARGETS.read_text())
-    # The board's scored metrics as PromQL, for moonshine-otel summary: the same queries, so the board and the summary
-    # can't disagree. `{sel}` is the client's series of a run; `$__range` and `$fps` are filled in. In targets.json's
-    # order; a metric without a query is an error here.
+    # The same queries for moonshine-otel summary, so it can't disagree with the board.
     queries = {"metrics": [{"key": key, "expr": SCORED[key]("{sel}"), "empty": NO_VALUE.get(key, "not measured"),
                             "decimals": DECIMALS.get(key, TILE_UNITS.get(m["unit"], ("", 2))[1])}
                            for key, m in targets["metrics"].items()]}

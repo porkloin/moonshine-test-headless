@@ -1,6 +1,6 @@
 # Architecture
 
-`moonshine-test-headless` is a bash script that runs inside the container. For each run it:
+`moonshine-test-headless` is a bash script that runs inside the container. It parses the options, then sources the files in `lib/` in order. For each run it:
 
 1. fetches the refs and runs the pixelforge and ferriscope GPU tests
 2. builds Moonshine against them, using cargo patches

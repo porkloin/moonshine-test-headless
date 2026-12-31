@@ -1,10 +1,5 @@
 #!/bin/bash
-# A smaller copy of a run's results.tar.gz, for attaching it where there's a size limit (GitHub's is 25 MB): the
-# same files, with the metric points that repeat their series' previous value left out (moonshine-otel compact).
-# The views and summaries it makes are the same. Written next to it as NAME-compact.tar.gz.
-#
-# With --no-traces, the traces are left out too (most of a full run's telemetry), as NAME-compact-no-traces.tar.gz:
-# the summary is still the same, as it's made from the metrics, but Grafana has no per-frame traces to show.
+# Make a smaller copy of a bundle by dropping metric points that repeat. --no-traces also drops the traces.
 #
 #   moonshine-test-compact RESULTS.tar.gz [--no-traces]
 set -euo pipefail
