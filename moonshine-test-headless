@@ -55,7 +55,7 @@
 #
 # Labels: podman container runlabel LABEL ghcr.io/porkloin/moonshine-test-headless -- OPTIONS
 #   run, run-nvidia (NVIDIA), run-remote (with --client), serve
-# Results land in ./moonshine-test-<time>-<refs>/: summary.md, logs/, results.tar.gz. Everything else: AGENTS.md.
+# Results land in ./moonshine-test-<time>-<refs>/: summary.md, logs/, results.tar.gz. How it works: ARCHITECTURE.md.
 set -euo pipefail
 
 # Color on a terminal, unless NO_COLOR is set. Checked before the output goes through tee into run.log, which gets
