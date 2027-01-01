@@ -1,6 +1,5 @@
 #!/bin/bash
-# A run's summary.md, made again from its results.tar.gz (or folder), with the test runs board's queries and the
-# harness's targets. Given a second bundle, it's set beside the first.
+# Print summary.md from a bundle, optionally beside a second one.
 #
 #   moonshine-test-summary BUNDLE [OTHER]
 set -euo pipefail

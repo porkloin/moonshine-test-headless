@@ -1,19 +1,15 @@
 #!/bin/bash
-# Explore runs' results.tar.gz in a throwaway Grafana: Prometheus, Tempo and Grafana start in this container, take
-# in the runs' telemetry and serve the boards until Ctrl+C. Nothing is kept.
+# Open bundles in a throwaway Grafana. With two, the board compares the first with the second.
 #
 #   moonshine-test-view BUNDLE...
 #
-# BUNDLE is a results.tar.gz, a run's folder, or its logs/otlp spool, relative to the current folder (/results here).
-# With more than one, the test runs board opens with the first as run A and the second as run B.
+# BUNDLE is a results.tar.gz, a run's folder, or its logs/otlp.
 set -euo pipefail
 
 die() { echo "moonshine-test-view: $*" >&2; exit 2; }
 start_port=${MOONSHINE_TEST_VIEW_PORT:-3333}
 
-# This container shares the host's network, so every service listens on 127.0.0.1, on a port picked when it binds:
-# a port that answers bash's /dev/tcp is taken (the image has no ss/netstat), and ports picked in this run are
-# remembered so its services never share one. Grafana scans up from 3333, the rest from 19090.
+# The container is on the host's network, so look for free ports. The image has no ss or netstat, so try connecting.
 picked_ports=()
 port_pick=
 service_pid=
@@ -44,9 +40,7 @@ up() {
 	done
 	return 1
 }
-# $1 the service's pid, $2 seconds: it is up that long. A service that can't bind notices late (Grafana takes a
-# dozen seconds, and its port answers the whole time when a concurrent viewer owns it), so the port is only
-# announced once this service's own process has survived a look at it.
+# $1 pid, $2 seconds: did the service stay up that long? Grafana takes a while to notice that its port is taken.
 alive() {
 	local i
 	for i in $(seq $(( $2 * 2 ))); do
@@ -55,9 +49,8 @@ alive() {
 	done
 	return 0
 }
-# $1 the service's name (its log file), $2 the port to scan up from, $3 its ready path, $4 seconds to wait for it,
-# $5 the starter: it binds $port_pick and backgrounds the process in service_pid, $6 seconds it must stay up.
-# A port a concurrent viewer takes between picking and binding only moves this service to the next free port.
+# $1 name, $2 first port to try, $3 ready path, $4 timeout, $5 function that starts it, $6 seconds it must stay up.
+# Tries the next port if another viewer takes this one first.
 start_service() {
 	local name=$1 from=$2 path=$3 secs=$4 starter=$5 settle=$6 try bound
 	for try in 1 2 3 4; do
@@ -79,7 +72,7 @@ start_service() {
 work=$(mktemp -d)
 trap 'kill $(jobs -p) 2>/dev/null; wait 2>/dev/null; rm -rf "$work"' EXIT
 
-# Each bundle's spool: OTLP requests as files named <nanoseconds>-..., one per batch.
+# Spool files are named <nanoseconds>-...
 spools=()
 for arg in "$@"; do
 	bundle=$arg
@@ -100,8 +93,7 @@ for arg in "$@"; do
 	spools+=("$spool")
 done
 
-# Prometheus takes samples out of order within a year, and keeps them whatever their age. Tempo dates blocks by
-# their spans, not by when they arrived, keeps them, and searches the ingester for any time range.
+# Accept old data: samples and spans can be from months ago.
 mkdir -p "$work/prometheus" "$work/tempo" "$work/grafana/provisioning/datasources" \
 	"$work/grafana/provisioning/dashboards"
 cat > "$work/prometheus.yaml" <<'EOF'
@@ -232,14 +224,14 @@ for spool in "${spools[@]}"; do
 	[ -e "${traces[0]}" ] || traces=()
 	echo "Loading run $n of ${#spools[@]}: ${#metrics[@]} metric batches, ${#traces[@]} trace batches..."
 	before=$(runs)
-	# In name order, which is time order, so Prometheus takes nearly every sample in order.
+	# Name order is time order.
 	for f in "${metrics[@]}"; do post "http://127.0.0.1:$prom_port/api/v1/otlp/v1/metrics" "$f" || echo "$f" >> "$work/failed"; done
 	[ ${#traces[@]} -eq 0 ] || printf '%s\0' "${traces[@]}" |
 		xargs -0 -P 8 -n 1 bash -c 'post "http://127.0.0.1:'"$otlp_http_port"'/v1/traces" "$0" || echo "$0" >> "$work/failed"' || true
 	# This bundle's run, for the board's A and B.
 	new=$(comm -13 <(echo "$before" | sort) <(runs | sort) | head -1)
 	[ -z "$new" ] || picked+=("$new")
-	# The time range covering every run, from first and last batches, with a minute either side.
+	# The range covering every run, with a minute either side.
 	first=$(basename "${metrics[0]}") last=$(basename "${metrics[-1]}")
 	a=$(( 10#${first%%-*} / 1000000 - 60000 )) b=$(( 10#${last%%-*} / 1000000 + 60000 ))
 	[ -n "$from" ] && [ "$from" -le "$a" ] || from=$a
